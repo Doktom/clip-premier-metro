@@ -1,29 +1,37 @@
-import os, sys, math, subprocess
+import os, sys, math, subprocess, json, glob
 import numpy as np
 from PIL import Image
 import imageio_ffmpeg
 
-W, H, FPS, DUR, XF = 1280, 720, 24, 30.0, 1.2
+W, H, FPS, DUR, XF = 1280, 720, 24, 167.1, 1.2
 MEDIA = sys.argv[1]
 AUDIO = os.path.join(MEDIA, 'Premier métro.mp3')
 OUT = sys.argv[2]
-SEG = DUR / 6
+PLAN = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'plan.json')))
+N_SHOTS = len(PLAN)
+STARTS = [p[0] for p in PLAN] + [DUR]
 
-# per shot: (zoom0, cx0, cy0, zoom1, cx1, cy1), centres as fractions of the image
+# camera moves, used in turn: (zoom0, cx0, cy0, zoom1, cx1, cy1)
 MOVES = [
-    (1.00, .50, .50, 1.18, .62, .47),
+    (1.00, .50, .50, 1.18, .60, .47),
     (1.16, .42, .52, 1.04, .55, .48),
     (1.05, .40, .50, 1.18, .60, .47),
-    (1.18, .40, .60, 1.08, .58, .43),
-    (1.04, .55, .52, 1.18, .42, .50),
-    (1.22, .48, .60, 1.00, .50, .50),
+    (1.18, .40, .56, 1.08, .58, .44),
+    (1.04, .55, .52, 1.17, .44, .48),
+    (1.20, .48, .56, 1.00, .50, .50),
 ]
-imgs = [Image.open(os.path.join(MEDIA, 'ordre', f'{i}.png')).convert('RGB') for i in range(6)]
+
+def find(key):
+    f = glob.glob(os.path.join(MEDIA, 'images', '*', f'*_{key}.png'))
+    assert len(f) == 1, key
+    return Image.open(f[0]).convert('RGB')
+
+imgs = [find(k) for _, k in PLAN]
 
 def shot(i, t):
-    u = min(max((t - i * SEG + XF / 2) / (SEG + XF), 0), 1)
+    u = min(max((t - STARTS[i] + XF / 2) / (STARTS[i + 1] - STARTS[i] + XF), 0), 1)
     u = u * .7 + .3 * u * u * (3 - 2 * u)
-    a = MOVES[i]
+    a = MOVES[i % len(MOVES)]
     z, cx, cy = (a[k] + (a[k + 3] - a[k]) * u for k in range(3))
     im = imgs[i]
     base = min(im.width / W, im.height / H) / z
@@ -61,23 +69,23 @@ white = np.array([252, 249, 242], np.float32)
 cmd = [imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-loglevel', 'error',
        '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{W}x{H}', '-r', str(FPS), '-i', '-',
        '-t', str(DUR), '-i', AUDIO, '-map', '0:v', '-map', '1:a',
-       '-af', 'afade=t=in:d=0.3,afade=t=out:st=27:d=3',
+       '-af', 'afade=t=in:d=0.3,afade=t=out:st=163:d=4',
        '-c:v', 'libx264', '-crf', '19', '-pix_fmt', 'yuv420p',
        '-c:a', 'aac', '-b:a', '192k', '-t', str(DUR), '-movflags', '+faststart', OUT]
 p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
 for n in range(int(DUR * FPS)):
     t = n / FPS
-    i = min(int(t / SEG), 5)
+    i = max(k for k in range(N_SHOTS) if STARTS[k] <= t)
     f = shot(i, t)
-    edge = round(t / SEG)
-    d = t - edge * SEG
-    if 0 < edge < 6 and abs(d) < XF / 2:
+    edge = min(range(1, N_SHOTS), key=lambda k: abs(t - STARTS[k]))
+    d = t - STARTS[edge]
+    if abs(d) < XF / 2:
         m = d / XF + .5
         m = m * m * (3 - 2 * m)
         f = shot(edge - 1, t) * (1 - m) + shot(edge, t) * m
         f += (white - f) * (.25 * math.sin(math.pi * m))
     # slow drifting halo of light
-    hx, hy = W * (.2 + .6 * t / DUR), H * (.3 + .08 * math.sin(t * .5))
+    hx, hy = W * (.5 + .35 * math.sin(t * .15)), H * (.3 + .08 * math.sin(t * .5))
     halo = np.exp(-((xx - hx) ** 2 + (yy - hy) ** 2) / (2 * 260.0 ** 2))
     f += (255 - f) * (halo * (.12 + .06 * math.sin(t * 1.3)))[..., None]
     particles(f, t)
